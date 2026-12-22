@@ -1,0 +1,313 @@
+# Build Apps: AI APK Build (generated, v7)
+# Builds the Android app on GitHub's runners when Build Apps (or you) start it. Edit with care: Build Apps
+# regenerates this file when its version is outdated, and only ever changes this file.
+name: AI APK Build
+run-name: "AI APK Build ${{ inputs.build_id || 'workflow registered' }}"
+
+on:
+  # Pushing this file registers the workflow (GitHub only dispatches registered workflows); that run skips every job.
+  push:
+    paths: [".github/workflows/ai-apk-build.yml"]
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Build Apps build id
+        required: true
+        type: string
+      variant:
+        description: debug or release
+        required: false
+        default: debug
+        type: string
+      format:
+        description: apk, or aab (Play Store bundle, release only)
+        required: false
+        default: apk
+        type: string
+      mode:
+        description: build or keygen
+        required: false
+        default: build
+        type: string
+      install_test:
+        description: Install and launch on an emulator
+        required: false
+        default: "false"
+        type: string
+      notify_url:
+        required: false
+        default: ""
+        type: string
+      notify_token:
+        required: false
+        default: ""
+        type: string
+      keygen_key:
+        description: one-time public key (keygen only)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-apk-build-${{ inputs.build_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode != 'keygen'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      apk: ${{ steps.apk.outputs.apk }}
+      device_apk: ${{ steps.apk.outputs.device_apk }}
+      package: ${{ steps.apk.outputs.package }}
+    steps:
+      - name: "BA prepare: Checkout"
+        uses: actions/checkout@v7
+      - name: "BA toolchain: Java 21"
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: "BA toolchain: Gradle 9.9.3"
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.9.3"
+      - name: "BA build: Gradle assemble or bundle"
+        working-directory: "."
+        env:
+          V: ${{ inputs.variant }}
+          F: ${{ inputs.format || 'apk' }}
+          BID: ${{ inputs.build_id }}
+        run: |
+          case "$V" in debug|release) ;; *) echo "BA_ERROR: variant must be debug or release"; exit 1;; esac
+          case "$F" in apk) ;; aab) [ "$V" = "release" ] || { echo "BA_ERROR: an AAB is built for the Play Store and must be the release variant"; exit 1; };; *) echo "BA_ERROR: format must be apk or aab"; exit 1;; esac
+          [[ "$BID" =~ ^[A-Za-z0-9-]{1,64}$ ]] || { echo "BA_ERROR: invalid build id"; exit 1; }
+          if [ "$F" = "aab" ]; then T=":app:bundle${V^}"; else T=":app:assemble${V^}"; fi
+          gradle --no-daemon --stacktrace "$T"
+      - name: "BA sign: Sign and verify"
+        id: apk
+        env:
+          V: ${{ inputs.variant }}
+          F: ${{ inputs.format || 'apk' }}
+          IT: ${{ inputs.install_test }}
+          BID: ${{ inputs.build_id }}
+          BA_KEYSTORE_B64: ${{ secrets.BA_KEYSTORE_B64 }}
+          BA_KEYSTORE_PASSWORD: ${{ secrets.BA_KEYSTORE_PASSWORD }}
+          BA_KEY_ALIAS: ${{ secrets.BA_KEY_ALIAS }}
+          BA_KEY_PASSWORD: ${{ secrets.BA_KEY_PASSWORD }}
+          BA_DEBUG_KEYSTORE_B64: ${{ secrets.BA_DEBUG_KEYSTORE_B64 }}
+          KEY: ${{ inputs.keygen_key }}
+        run: |
+          set -euo pipefail
+          case "$V" in debug|release) ;; *) echo "BA_ERROR: variant must be debug or release"; exit 1;; esac
+          case "$F" in apk) ;; aab) [ "$V" = "release" ] || { echo "BA_ERROR: an AAB is built for the Play Store and must be the release variant"; exit 1; };; *) echo "BA_ERROR: format must be apk or aab"; exit 1;; esac
+          [[ "$BID" =~ ^[A-Za-z0-9-]{1,64}$ ]] || { echo "BA_ERROR: invalid build id"; exit 1; }
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          if [ "$F" = "aab" ]; then
+          AAB=$(find "app/build/outputs/bundle" -name '*.aab' -path "*$V*" | sort | head -1)
+          if [ -z "$AAB" ]; then echo "BA_ERROR: no $V AAB was produced under app/build/outputs/bundle"; exit 1; fi
+          echo "BA_APK_SOURCE=$AAB"
+          OUT="ba-app-$BID.aab"
+          cp "$AAB" "$OUT"
+          zip -q -d "$OUT" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' 'META-INF/MANIFEST.MF' >/dev/null 2>&1 || true
+          if [ -z "${BA_KEYSTORE_B64:-}" ]; then echo "SIGNING: the release keystore secret BA_KEYSTORE_B64 is not set in this repository (set up release signing in Build Apps)"; exit 1; fi
+          ( umask 077; echo "$BA_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"; printf '%s' "$BA_KEYSTORE_PASSWORD" > "$RUNNER_TEMP/ks.pass"; printf '%s' "$BA_KEY_PASSWORD" > "$RUNNER_TEMP/key.pass" )
+          jarsigner -keystore "$RUNNER_TEMP/release.p12" -storetype PKCS12 -storepass:env BA_KEYSTORE_PASSWORD -keypass:env BA_KEY_PASSWORD -sigalg SHA256withRSA -digestalg SHA-256 "$OUT" "$BA_KEY_ALIAS" > /dev/null
+          VER=$(jarsigner -verify -verbose -certs "$OUT" 2>&1 || true)
+          echo "$VER" | grep -E "Signed by|Digest algorithm|Signature algorithm" | sort -u | sed 's/^ */BA_VERIFY: /' || true
+          echo "$VER" | grep -q "jar verified" || { echo "SIGNING: jarsigner could not verify the signed AAB"; echo "$VER" | tail -20; exit 1; }
+          BTJ="$RUNNER_TEMP/bundletool.jar"
+          curl -fsSL -o "$BTJ" "https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $BTJ" | sha256sum -c - > /dev/null || { echo "BA_ERROR: bundletool download does not match its pinned SHA-256"; exit 1; }
+          java -jar "$BTJ" validate --bundle="$OUT" > /dev/null
+          MAN=$(java -jar "$BTJ" dump manifest --bundle="$OUT")
+          echo "$MAN" | grep -E "<manifest|<uses-sdk|<uses-permission|android:debuggable" | sed 's/^ */BA_BADGING: /' || true
+          PKG=$(java -jar "$BTJ" dump manifest --bundle="$OUT" --xpath /manifest/@package | tr -d '
+          ')
+          if [ "$IT" = "true" ]; then
+            java -jar "$BTJ" build-apks --bundle="$OUT" --output="$RUNNER_TEMP/u.apks" --mode=universal --ks="$RUNNER_TEMP/release.p12" --ks-pass="file:$RUNNER_TEMP/ks.pass" --ks-key-alias="$BA_KEY_ALIAS" --key-pass="file:$RUNNER_TEMP/key.pass"
+            unzip -p "$RUNNER_TEMP/u.apks" universal.apk > "ba-device-$BID.apk"
+            echo "device_apk=ba-device-$BID.apk" >> "$GITHUB_OUTPUT"
+          fi
+          rm -f "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/ks.pass" "$RUNNER_TEMP/key.pass"
+          else
+          APK=$(find "app/build/outputs/apk" -name '*.apk' -path "*$V*" | sort | head -1)
+          if [ -z "$APK" ]; then echo "BA_ERROR: no $V APK was produced under app/build/outputs/apk"; exit 1; fi
+          echo "BA_APK_SOURCE=$APK"
+          OUT="ba-app-$BID.apk"
+          if [ "$V" = "release" ]; then
+            if [ -z "${BA_KEYSTORE_B64:-}" ]; then echo "SIGNING: the release keystore secret BA_KEYSTORE_B64 is not set in this repository (set up release signing in Build Apps)"; exit 1; fi
+            echo "$BA_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            "$BT/zipalign" -p -f 4 "$APK" "$RUNNER_TEMP/aligned.apk"
+            "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.p12" --ks-pass env:BA_KEYSTORE_PASSWORD --ks-key-alias "$BA_KEY_ALIAS" --key-pass env:BA_KEY_PASSWORD --out "$OUT" "$RUNNER_TEMP/aligned.apk"
+            rm -f "$RUNNER_TEMP/release.p12"
+          elif [ -n "${BA_DEBUG_KEYSTORE_B64:-}" ]; then
+            # The repository's own debug key: every debug build has the same signature, so a newer build installs over an older one.
+            echo "$BA_DEBUG_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/debug.keystore"
+            "$BT/zipalign" -p -f 4 "$APK" "$RUNNER_TEMP/aligned.apk"
+            "$BT/apksigner" sign --ks "$RUNNER_TEMP/debug.keystore" --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android --out "$OUT" "$RUNNER_TEMP/aligned.apk"
+            rm -f "$RUNNER_TEMP/debug.keystore"
+            echo "BA_DEBUG_KEY: repository"
+          else
+            cp "$APK" "$OUT"
+            # First debug build: hand this runner's debug key to Build Apps (encrypted), which keeps it as a repository secret.
+            DK="${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore"
+            if [ -n "${KEY:-}" ] && [ -f "$DK" ]; then
+              (
+                set -euo pipefail; umask 077; W="$GITHUB_WORKSPACE/ba-debugkey-$BID.json"; cd "$RUNNER_TEMP"
+                printf '{"alias":"androiddebugkey","password":"android","keystore":"%s"}' "$(base64 -w0 "$DK")" > bundle.json
+                printf '%s' "$KEY" | base64 -d > pub.pem
+                openssl rand 64 > k.bin
+                ENC=$(head -c 32 k.bin | xxd -p -c 64); MAC=$(tail -c 32 k.bin | xxd -p -c 64); IV=$(openssl rand -hex 16)
+                openssl enc -aes-256-cbc -K "$ENC" -iv "$IV" -in bundle.json -out body.bin
+                openssl pkeyutl -encrypt -pubin -inkey pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 -in k.bin -out key.bin
+                TAG=$( (printf '%s' "$IV" | xxd -r -p; cat body.bin) | openssl dgst -sha256 -mac HMAC -macopt hexkey:$MAC -binary | xxd -p -c 64)
+                printf '{"v":1,"key":"%s","iv":"%s","body":"%s","tag":"%s"}' "$(base64 -w0 key.bin)" "$IV" "$(base64 -w0 body.bin)" "$TAG" > "$W"
+                rm -f bundle.json k.bin
+              ) && echo "BA_DEBUG_KEY: saved" || echo "BA_DEBUG_KEY: not saved"
+            fi
+          fi
+          "$BT/apksigner" verify --verbose --print-certs "$OUT" | grep -v -i "warning" | sed 's/^/BA_VERIFY: /'
+          "$BT/aapt2" dump badging "$OUT" | grep -E "^(package|sdkVersion|targetSdkVersion|application-label|launchable-activity|uses-permission):" | sed 's/^/BA_BADGING: /' || true
+          PKG=$("$BT/aapt2" dump badging "$OUT" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          echo "device_apk=$OUT" >> "$GITHUB_OUTPUT"
+          fi
+          echo "BA_SHA256=$(sha256sum "$OUT" | cut -d' ' -f1)"
+          echo "BA_SIZE=$(stat -c %s "$OUT")"
+          echo "apk=$OUT" >> "$GITHUB_OUTPUT"
+          echo "package=$PKG" >> "$GITHUB_OUTPUT"
+      - name: "BA upload: App artifact"
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.apk.outputs.apk }}
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+      - name: "BA upload: Universal APK for the emulator (AAB only)"
+        if: inputs.format == 'aab' && inputs.install_test == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.apk.outputs.device_apk }}
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+      - name: "BA upload: Debug key (first debug build only)"
+        if: inputs.variant != 'release' && inputs.keygen_key != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: ba-debugkey-${{ inputs.build_id }}.json
+          archive: false
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: "BA notify: Tell Build Apps"
+        if: always() && inputs.notify_url != ''
+        env:
+          URL: ${{ inputs.notify_url }}
+          TOKEN: ${{ inputs.notify_token }}
+          BID: ${{ inputs.build_id }}
+          STATUS: ${{ job.status }}
+        run: |
+          curl -fsS -m 75 -X POST "$URL" -H "Content-Type: application/json" -H "X-BA-Build: $BID" -H "X-BA-Token: $TOKEN" -d "{\"job\":\"build\",\"status\":\"$STATUS\",\"run\":\"$GITHUB_RUN_ID\"}" || echo "notify failed (the server also checks on its own)"
+
+  install_test:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.mode != 'keygen' && inputs.install_test == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: "BA device: Enable KVM"
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: "BA device: Download the APK"
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.device_apk }}
+      - name: "BA device: Install script"
+        run: |
+          cat > ba_install.sh <<'BA_EOF'
+          set -u
+          APK="$1"; PKG="$2"
+          adb install -r "$APK" && echo "BA_INSTALL: installed"
+          adb logcat -c || true
+          adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+          sleep 12
+          PID=$(adb shell pidof "$PKG" | tr -d '\r')
+          CRASH=$(adb logcat -d -b crash 2>/dev/null | grep -c "$PKG" || true)
+          if [ -n "$PID" ] && [ "$CRASH" = "0" ]; then echo "BA_INSTALL: running pid=$PID"; exit 0; fi
+          echo "BA_INSTALL: not running (crash lines: $CRASH)"
+          adb logcat -d -b crash | tail -60
+          adb logcat -d | grep -E "AndroidRuntime|FATAL" | tail -60
+          exit 1
+          BA_EOF
+      - name: "BA device: Install and launch on an emulator"
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: bash ba_install.sh "${{ needs.build.outputs.device_apk }}" "${{ needs.build.outputs.package }}"
+      - name: "BA notify: Tell Build Apps"
+        if: always() && inputs.notify_url != ''
+        env:
+          URL: ${{ inputs.notify_url }}
+          TOKEN: ${{ inputs.notify_token }}
+          BID: ${{ inputs.build_id }}
+          STATUS: ${{ job.status }}
+        run: |
+          curl -fsS -m 75 -X POST "$URL" -H "Content-Type: application/json" -H "X-BA-Build: $BID" -H "X-BA-Token: $TOKEN" -d "{\"job\":\"install_test\",\"status\":\"$STATUS\",\"run\":\"$GITHUB_RUN_ID\"}" || echo "notify failed (the server also checks on its own)"
+
+  keygen:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'keygen'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: "BA toolchain: Java"
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: "BA sign: Generate the release keystore"
+        env:
+          KEY: ${{ inputs.keygen_key }}
+          BID: ${{ inputs.build_id }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          [[ "$BID" =~ ^[A-Za-z0-9-]{1,64}$ ]] || { echo "BA_ERROR: invalid build id"; exit 1; }
+          umask 077
+          cd "$RUNNER_TEMP"
+          PASS=$(openssl rand -hex 24); echo "::add-mask::$PASS"
+          keytool -genkeypair -keystore release.p12 -storetype PKCS12 -alias upload -keyalg RSA -keysize 4096 -validity 10000 \
+            -dname "CN=$OWNER, O=Build Apps release key" -storepass "$PASS" -keypass "$PASS" >/dev/null 2>&1
+          printf '{"alias":"upload","password":"%s","keystore":"%s"}' "$PASS" "$(base64 -w0 release.p12)" > bundle.json
+          rm -f release.p12
+          printf '%s' "$KEY" | base64 -d > pub.pem
+          openssl rand 64 > k.bin
+          ENC=$(head -c 32 k.bin | xxd -p -c 64); MAC=$(tail -c 32 k.bin | xxd -p -c 64); IV=$(openssl rand -hex 16)
+          openssl enc -aes-256-cbc -K "$ENC" -iv "$IV" -in bundle.json -out body.bin
+          openssl pkeyutl -encrypt -pubin -inkey pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 -in k.bin -out key.bin
+          TAG=$( (printf '%s' "$IV" | xxd -r -p; cat body.bin) | openssl dgst -sha256 -mac HMAC -macopt hexkey:$MAC -binary | xxd -p -c 64)
+          printf '{"v":1,"key":"%s","iv":"%s","body":"%s","tag":"%s"}' "$(base64 -w0 key.bin)" "$IV" "$(base64 -w0 body.bin)" "$TAG" > "$GITHUB_WORKSPACE/ba-keygen-$BID.json"
+          rm -f bundle.json k.bin
+      - name: "BA upload: Encrypted keystore"
+        uses: actions/upload-artifact@v7
+        with:
+          path: ba-keygen-${{ inputs.build_id }}.json
+          archive: false
+          retention-days: 1
+      - name: "BA notify: Tell Build Apps"
+        if: always() && inputs.notify_url != ''
+        env:
+          URL: ${{ inputs.notify_url }}
+          TOKEN: ${{ inputs.notify_token }}
+          BID: ${{ inputs.build_id }}
+          STATUS: ${{ job.status }}
+        run: |
+          curl -fsS -m 75 -X POST "$URL" -H "Content-Type: application/json" -H "X-BA-Build: $BID" -H "X-BA-Token: $TOKEN" -d "{\"job\":\"keygen\",\"status\":\"$STATUS\",\"run\":\"$GITHUB_RUN_ID\"}" || echo "notify failed (the server also checks on its own)"

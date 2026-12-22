@@ -1,4 +1,4 @@
-# Build Apps: AI APK Build (generated, v7)
+# Build Apps: AI APK Build (generated, v8)
 # Builds the Android app on GitHub's runners when Build Apps (or you) start it. Edit with care: Build Apps
 # regenerates this file when its version is outdated, and only ever changes this file.
 name: AI APK Build
@@ -180,14 +180,14 @@ jobs:
           echo "BA_SIZE=$(stat -c %s "$OUT")"
           echo "apk=$OUT" >> "$GITHUB_OUTPUT"
           echo "package=$PKG" >> "$GITHUB_OUTPUT"
-      - name: "BA upload: App artifact"
+      - name: "BA artifact: App artifact"
         uses: actions/upload-artifact@v7
         with:
           path: ${{ steps.apk.outputs.apk }}
           archive: false
           retention-days: 30
           if-no-files-found: error
-      - name: "BA upload: Universal APK for the emulator (AAB only)"
+      - name: "BA artifact: Universal APK for the emulator (AAB only)"
         if: inputs.format == 'aab' && inputs.install_test == 'true'
         uses: actions/upload-artifact@v7
         with:
@@ -195,7 +195,7 @@ jobs:
           archive: false
           retention-days: 1
           if-no-files-found: error
-      - name: "BA upload: Debug key (first debug build only)"
+      - name: "BA artifact: Debug key (first debug build only)"
         if: inputs.variant != 'release' && inputs.keygen_key != ''
         uses: actions/upload-artifact@v7
         with:
@@ -296,7 +296,7 @@ jobs:
           TAG=$( (printf '%s' "$IV" | xxd -r -p; cat body.bin) | openssl dgst -sha256 -mac HMAC -macopt hexkey:$MAC -binary | xxd -p -c 64)
           printf '{"v":1,"key":"%s","iv":"%s","body":"%s","tag":"%s"}' "$(base64 -w0 key.bin)" "$IV" "$(base64 -w0 body.bin)" "$TAG" > "$GITHUB_WORKSPACE/ba-keygen-$BID.json"
           rm -f bundle.json k.bin
-      - name: "BA upload: Encrypted keystore"
+      - name: "BA artifact: Encrypted keystore"
         uses: actions/upload-artifact@v7
         with:
           path: ba-keygen-${{ inputs.build_id }}.json

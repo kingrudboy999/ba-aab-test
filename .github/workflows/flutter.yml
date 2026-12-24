@@ -1,0 +1,93 @@
+name: Flutter
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ios:
+        description: "Also build for the iOS simulator (macOS runner: GitHub bills 10x minutes on private repositories)"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      # The platform folders (Android, web) are generated here; lib/ and test/ are never overwritten.
+      - name: Generate platform folders
+        run: flutter create --no-pub --platforms=android,web --project-name door_scan .
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+      - name: Build APK (debug)
+        run: flutter build apk --debug
+      - name: Build web
+        run: flutter build web
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-debug-apk
+          path: build/app/outputs/flutter-apk/app-debug.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web
+          path: build/web
+
+  # iOS: only when started by hand with "ios" ticked (Actions -> Flutter -> Run workflow). Simulator builds are debug
+  # builds (Flutter has no release mode for the simulator). Real devices and .ipa files need an Apple Developer
+  # account (not set up here).
+  ios:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.ios
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate the iOS folder
+        run: flutter create --no-pub --platforms=ios --project-name door_scan .
+      - run: flutter pub get
+      - name: Pick an iPhone simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["devices"]
+          ios = sorted((k for k in d if ".iOS-" in k), key=lambda k: [int(x) for x in k.split(".iOS-")[1].split("-")], reverse=True)
+          print(next(x["udid"] for k in ios for x in d[k] if x["name"].startswith("iPhone")))')
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+      - name: Build for the simulator
+        run: flutter build ios --simulator --debug
+      - name: Install, launch and screenshot on the simulator
+        run: |
+          UDID=${{ steps.sim.outputs.udid }}
+          APP=$(find build/ios/iphonesimulator -maxdepth 1 -name '*.app' | head -1)
+          BID=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" "$BID"
+          sleep 15
+          xcrun simctl spawn "$UDID" launchctl list | grep "UIKitApplication:$BID" || { echo "The app is not running after launch"; exit 1; }
+          echo "running: $BID"
+          xcrun simctl io "$UDID" screenshot screenshot.png
+          ditto -c -k --keepParent "$APP" simulator-app.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-simulator-app
+          path: |
+            simulator-app.zip
+            screenshot.png
